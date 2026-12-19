@@ -1,0 +1,7 @@
+# GhostRecon scope allowlist. Copy to scope.txt (or pass --scope).
+# One target per line: a domain, a host, or a CIDR you are AUTHORIZED to test.
+# Subdomains of a listed domain are automatically in scope.
+# Lines starting with # are ignored.
+#
+# example.com
+# 203.0.113.0/24

@@ -1,0 +1,23 @@
+# Secrets & env
+.env
+
+# Virtualenv
+.venv/
+venv/
+
+# Scan output
+results/
+results_*/
+*.json.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Tool artifacts
+ghostrecon_ffuf_*
+
+# Personal / local — never publish
+chat-transcript.*
+session-export-*.zip

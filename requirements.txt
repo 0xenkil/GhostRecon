@@ -1,0 +1,6 @@
+# GhostRecon — Python 3.10+ (Ubuntu 22.04 ships 3.10). No PEP 701 syntax used.
+requests>=2.31.0
+dnspython>=2.6.1
+# Optional but recommended (tool degrades gracefully if missing):
+rich>=13.7.0
+python-whois>=0.9.4

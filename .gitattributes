@@ -1,0 +1,15 @@
+# Normalize line endings: store and check out text as LF everywhere so shell
+# scripts stay runnable on Linux regardless of the cloner's platform.
+* text=auto eol=lf
+
+# Explicitly LF for scripts/code (defensive).
+*.sh   text eol=lf
+*.py   text eol=lf
+*.txt  text eol=lf
+*.md   text eol=lf
+
+# Never touch binaries.
+*.png  binary
+*.jpg  binary
+*.gz   binary
+*.zip  binary
