@@ -261,6 +261,93 @@ class GhostReconTests(unittest.TestCase):
         self.assertIn("https://api.target.test", seen_nuclei_targets)
         self.assertIn("https://target.test", seen_nuclei_targets)
 
+    def test_streaming_tool_runner_and_live_progress_callbacks(self):
+        from recon import tools as rtools
+
+        # 1) Real subprocess streaming + heartbeat tick via python -c
+        py = Path(sys.executable).name.replace(".exe", "")
+        if rtools.have(sys.executable) or rtools.have(py):
+            exe = sys.executable if rtools.have(sys.executable) else py
+            lines_seen: list[str] = []
+            ticks_seen: list[float] = []
+            code = (
+                "import sys, time; "
+                "print('hit-1', flush=True); "
+                "time.sleep(0.35); "
+                "print('hit-2', flush=True)"
+            )
+            res = rtools.run(
+                [exe, "-c", code],
+                timeout=10,
+                on_line=lines_seen.append,
+                on_tick=ticks_seen.append,
+                tick_interval=0.15,
+            )
+            self.assertTrue(res.ran)
+            self.assertFalse(res.timed_out)
+            self.assertEqual(lines_seen, ["hit-1", "hit-2"])
+            self.assertGreaterEqual(len(ticks_seen), 1)
+
+        # 2) Passive progress emits 12 start + 12 done events in order
+        p_events: list[dict] = []
+        p_store = FindingStore()
+        with (
+            patch("recon.passive._dns", return_value={"A": ["93.184.216.34"]}),
+            patch("recon.passive._whois_lookup", return_value={"registrar": "IANA"}),
+            patch("recon.passive._tls", return_value={"protocol": "TLSv1.3"}),
+            patch("recon.passive._http_fingerprint", return_value={"status": 200, "_body": ""}),
+            patch("recon.passive._email_security", return_value={"spf": ["v=spf1 -all"], "dmarc": []}),
+            patch("recon.passive._well_known", return_value={}),
+            patch("recon.passive._crtsh", return_value=["api.target.test"]),
+            patch("recon.passive._wayback", return_value=[]),
+            patch("recon.surface.analyze_js_surface", return_value={"scripts": [], "endpoints": []}),
+            patch("recon.surface.check_subdomain_takeovers", return_value=[]),
+            patch("recon.passive._shodan", return_value={}),
+            patch("recon.passive._virustotal", return_value={}),
+        ):
+            passive.run_passive("target.test", "https://target.test", p_store, progress=p_events.append)
+
+        starts = [e for e in p_events if e["event"] == "start"]
+        dones = [e for e in p_events if e["event"] == "done"]
+        self.assertEqual(len(starts), 12)
+        self.assertEqual(len(dones), 12)
+        self.assertEqual([e["idx"] for e in starts], list(range(1, 13)))
+
+        # 3) Active progress streams live hits + nuclei alerts as lines arrive
+        a_events: list[dict] = []
+        a_store = FindingStore()
+        enf = ScopeEnforcer(["target.test"])
+
+        def _fake_stream_run(argv, timeout=None, input_text=None, on_line=None, on_tick=None):
+            tool = argv[0]
+            res = MagicMock(ran=True, returncode=0, stderr="", timed_out=False, note="")
+            if tool == "subfinder":
+                out = "api.target.test\n"
+            elif tool == "httpx":
+                out = '{"url":"https://api.target.test","status_code":200,"tech":["FastAPI"]}\n'
+            elif tool == "nuclei":
+                out = '{"template-id":"missing-hsts","matched-at":"https://api.target.test","info":{"name":"Missing HSTS","severity":"medium"}}\n'
+            else:
+                out = ""
+            if on_line:
+                for ln in out.splitlines():
+                    on_line(ln)
+            res.stdout = out
+            return res
+
+        with patch("recon.tools.run", side_effect=_fake_stream_run):
+            active.run_active(
+                "target.test", "https://target.test", enf, a_store,
+                ["subfinder", "httpx", "nuclei"], progress=a_events.append,
+            )
+
+        kinds = [e["event"] for e in a_events]
+        self.assertIn("live", kinds)
+        self.assertIn("alert", kinds)
+        alerts = [e for e in a_events if e["event"] == "alert"]
+        self.assertEqual(alerts[0]["severity"], "medium")
+        self.assertIn("Missing HSTS", alerts[0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

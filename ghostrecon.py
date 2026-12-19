@@ -19,20 +19,25 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
 import config
 from core.consent import require_consent, ConsentError
 
-# Make output robust on any locale (Windows cp1252, or a C-locale Linux box):
-# the banner and markers use UTF-8; reconfigure stdout/stderr to not choke.
+# Make output robust and unbuffered on any locale (Windows cp1252, C-locale
+# Linux, SSH sessions, or piped runs) so live progress appears immediately.
 for _s in (sys.stdout, sys.stderr):
     try:
-        _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-    except (AttributeError, ValueError):
-        pass
+        _s.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)  # type: ignore[attr-defined]
+    except (AttributeError, ValueError, TypeError):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except (AttributeError, ValueError):
+            pass
 from core.scope import ScopeEnforcer, ScopeViolation, host_of
 from recon.findings import FindingStore
 from recon import passive, active, installer, tools
@@ -40,20 +45,46 @@ from ai.backend import AIBackend
 from ai import planner, assessor
 from core import report, diff
 
+_TAG_RE = re.compile(
+    r"\[(?:/|(?:bold|dim|cyan|green|yellow|red|magenta|white)"
+    r"(?:\s+(?:bold|dim|cyan|green|yellow|red|magenta|white))*)\]"
+)
+
 try:
     from rich.console import Console
+    from rich.markup import escape as _esc
     from rich.prompt import Prompt, Confirm
     from rich.panel import Panel
     _RICH = True
-    _con = Console()
+    _con = Console(highlight=False)
 
-    def _p(msg): _con.print(msg)
+    def _p(msg, end: str = "\n") -> None:
+        _con.print(msg, end=end, soft_wrap=True)
+        try:
+            sys.stdout.flush()
+        except OSError:
+            pass
 except ImportError:
     _RICH = False
 
-    def _p(msg):
-        import re as _re
-        print(_re.sub(r"\[/?[a-z0-9 _#]+\]", "", str(msg)))
+    def _esc(s: object) -> str:
+        return str(s)
+
+    def _p(msg, end: str = "\n") -> None:
+        print(_TAG_RE.sub("", str(msg)), end=end, flush=True)
+
+
+def _sev_markup(sev: str) -> str:
+    s = (sev or "info").lower()
+    if s == "critical":
+        return "[bold red]! [CRITICAL][/]"
+    if s == "high":
+        return "[bold red]! [HIGH][/]"
+    if s == "medium":
+        return "[yellow]! [MEDIUM][/]"
+    if s == "low":
+        return "[cyan]* [LOW][/]"
+    return "[dim]· [INFO][/]"
 
 
 def _ask(prompt: str, default: str = "", choices: list | None = None) -> str:
@@ -176,6 +207,8 @@ def main() -> int:
     ap.add_argument("--tools", help="comma-separated active tools to force (overrides the AI plan), e.g. httpx,nmap")
     ap.add_argument("--diff", metavar="FILE|latest",
                     help="compare findings against a previous JSON report (or 'latest' in --out)")
+    ap.add_argument("-q", "--quiet", action="store_true",
+                    help="suppress per-step live progress lines (show phase summaries only)")
     ap.add_argument("--version", action="version", version="%s %s" % (config.APP_NAME, config.APP_VERSION))
     args = ap.parse_args()
 
@@ -227,14 +260,61 @@ def main() -> int:
     _p("  scope     : %s" % ", ".join(scope))
     _p("  mode      : %s" % args.mode)
     _p("  ai        : %s" % ai_state)
-    _p("  operator  : %s  [consent %s]" % (consent.operator, consent.fingerprint))
+    _p("  operator  : %s  [dim]%s[/]" % (_esc(consent.operator), _esc("[consent %s]" % consent.fingerprint)))
 
     store = FindingStore()
+    scan_t0 = time.monotonic()
+
+    def _on_passive(ev: dict) -> None:
+        kind = ev.get("event")
+        if kind == "start":
+            label = str(ev.get("label", ""))
+            dots = "." * max(2, 36 - len(label))
+            _p("  [dim][%2d/%2d][/] %s [dim]%s[/] " % (ev["idx"], ev["total"], _esc(label), dots), end="")
+        elif kind == "done":
+            added = int(ev.get("added", 0))
+            add_txt = ("[green]+%d[/]" % added) if added else "[dim]+0[/]"
+            _p("%s  [dim](%s, %.1fs)[/]" % (_esc(ev.get("summary", "")), add_txt, ev.get("elapsed", 0.0)))
+            for f in ev.get("notable") or []:
+                _p("          %s %s — %s" % (_sev_markup(f.severity), _esc(f.title), _esc(f.detail[:110])))
+
+    def _on_active(ev: dict) -> None:
+        kind = ev.get("event")
+        if kind == "start":
+            _p("  [bold cyan][%d/%d] %s[/] [dim]— %s[/]" % (
+                ev["idx"], ev["total"], _esc(ev["step"]), _esc(ev.get("desc", "")),
+            ))
+        elif kind == "live":
+            _p("        [dim]+ %s[/]" % _esc(ev.get("text", "")))
+        elif kind == "alert":
+            _p("        %s %s" % (_sev_markup(ev.get("severity", "info")), _esc(ev.get("text", ""))))
+        elif kind == "tick":
+            detail = ev.get("detail", "")
+            extra = (", " + _esc(detail)) if detail else ""
+            _p("        [dim]... %s still running (%ds elapsed%s)[/]" % (
+                _esc(ev["step"]), int(ev.get("elapsed", 0)), extra,
+            ))
+        elif kind == "done":
+            if ev.get("skipped"):
+                _p("        [yellow]skipped[/] — %s" % _esc(ev["skipped"]))
+            elif ev.get("error"):
+                _p("        [yellow]%s[/] [dim](%.1fs)[/]" % (_esc(ev.get("summary", "")), ev.get("elapsed", 0.0)))
+            else:
+                status_lbl = "[yellow]timed out (partial)[/]" if ev.get("timed_out") else "[green]done[/]"
+                added = int(ev.get("added", 0))
+                add_s = "+%d finding%s" % (added, "" if added == 1 else "s")
+                _p("        %s in %.1fs — %s [dim](%s)[/]" % (
+                    status_lbl, ev.get("elapsed", 0.0), _esc(ev.get("summary", "")), add_s,
+                ))
 
     # ── 3. Passive baseline ────────────────────────────────────────────────
-    _p("[cyan]>> passive recon...[/]")
-    baseline = passive.run_passive(host, base_url, store, enforcer=enforcer, ips=ips)
-    _p("  passive findings: %d" % len(store))
+    _p("[cyan]>> passive recon[/] [dim](12 checks)[/]")
+    t_pass = time.monotonic()
+    baseline = passive.run_passive(
+        host, base_url, store, enforcer=enforcer, ips=ips,
+        progress=None if args.quiet else _on_passive,
+    )
+    _p("  passive complete: [bold]%d[/] finding(s) in %.1fs" % (len(store), time.monotonic() - t_pass))
 
     meta: dict = {"mode": args.mode, "resolved": ips, "ai_backend": ai_state, "plan": [], "plan_reason": ""}
 
@@ -253,27 +333,42 @@ def main() -> int:
                 steps = [t.strip().lower() for t in args.tools.split(",") if t.strip().lower() in catalog]
                 reason = "operator-forced via --tools"
             else:
+                if not args.quiet:
+                    _p("[cyan]>> planning active recon...[/]")
                 steps, reason = planner.plan(host, baseline, store, catalog, ai if provider != "none" else None)
             meta["plan"], meta["plan_reason"] = steps, reason
-            _p("[cyan]>> active plan:[/] %s  [dim](%s)[/]" % (", ".join(steps) or "none", reason))
+            _p("[cyan]>> active plan:[/] %s  [dim](%s)[/]" % (", ".join(steps) or "none", _esc(reason)))
             if auto_install and steps:
-                _p("[cyan]>> ensuring tools...[/]")
-                meta["tool_install"] = installer.ensure(steps, True, log=lambda m: _p("  [dim]%s[/]" % m))
+                missing = [t for t in steps if not tools.have(t)]
+                if missing:
+                    _p("[cyan]>> installing missing tools:[/] %s" % ", ".join(missing))
+                meta["tool_install"] = installer.ensure(steps, True, log=lambda m: _p("  [dim]%s[/]" % _esc(m)))
             runnable = [t for t in steps if tools.have(t)]
             skipped = [t for t in steps if t not in runnable]
             if skipped:
                 _p("[yellow]  unavailable (skipped): %s[/]" % ", ".join(skipped))
-            subs = baseline.get("subdomains") or []
-            active.run_active(host, base_url, enforcer, store, runnable, subdomains=subs)
+            if runnable:
+                _p("[cyan]>> active recon[/] [dim](%d tool%s)[/]" % (
+                    len(runnable), "" if len(runnable) == 1 else "s",
+                ))
+                t_act = time.monotonic()
+                subs = baseline.get("subdomains") or []
+                active.run_active(
+                    host, base_url, enforcer, store, runnable,
+                    subdomains=subs, progress=None if args.quiet else _on_active,
+                )
+                _p("  active complete: [bold]%d[/] total finding(s) in %.1fs" % (
+                    len(store), time.monotonic() - t_act,
+                ))
             meta["tool_inventory"] = active.tool_inventory()
-            _p("  total findings: %d" % len(store))
 
     # ── 5. AI assessment (citations enforced) ──────────────────────────────
     _p("[cyan]>> assessment...[/]")
+    t_ass = time.monotonic()
     assessment = assessor.assess(base_url, store, ai if provider != "none" else None)
-    _p("  overall risk : [bold]%s[/]  (issues: %d, dropped-uncited: %d)" % (
+    _p("  overall risk : [bold]%s[/]  (issues: %d, dropped-uncited: %d, %.1fs)" % (
         assessment.get("overall_risk", "info").upper(), len(assessment.get("issues", [])),
-        assessment.get("dropped_uncited_issues", 0)))
+        assessment.get("dropped_uncited_issues", 0), time.monotonic() - t_ass))
 
     # ── 6. Optional diff + Report ──────────────────────────────────────────
     out_dir = Path(args.out)
@@ -281,24 +376,26 @@ def main() -> int:
     if args.diff:
         prev_path = diff.resolve_previous(args.diff, base_url, out_dir)
         if prev_path is None:
-            _p("[yellow]  diff: no previous report matched '%s' — skipping diff.[/]" % args.diff)
+            _p("[yellow]  diff: no previous report matched '%s' — skipping diff.[/]" % _esc(args.diff))
         else:
             prev_rep = diff.load_report(prev_path)
             if prev_rep is None:
-                _p("[yellow]  diff: could not parse '%s' — skipping diff.[/]" % prev_path)
+                _p("[yellow]  diff: could not parse '%s' — skipping diff.[/]" % _esc(prev_path))
             else:
                 diff_data = diff.compute_diff(
                     store.to_list(), assessment.get("overall_risk", "info"),
                     prev_rep, prev_label=prev_path.name,
                 )
                 _p("[cyan]>> diff vs %s:[/] +%d new, -%d resolved, ~%d changed" % (
-                    prev_path.name, len(diff_data["added"]),
+                    _esc(prev_path.name), len(diff_data["added"]),
                     len(diff_data["removed"]), len(diff_data["changed"]),
                 ))
 
     rep = report.build(base_url, store, assessment, consent, meta, diff_data=diff_data)
     paths = report.write_all(rep, out_dir, store)
-    _p("[bold green][OK] report written:[/]")
+    _p("[bold green][OK] report written[/] [dim](%d findings, %.1fs total)[/]:" % (
+        len(store), time.monotonic() - scan_t0,
+    ))
     for kind, p in paths.items():
         _p("    %-4s %s" % (kind, p))
     return 0

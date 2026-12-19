@@ -18,6 +18,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 
 from recon import tools
 
@@ -107,15 +109,82 @@ def _env() -> dict:
     return env
 
 
-def _run(argv: list[str], timeout: int = INSTALL_TIMEOUT):
+def _run(argv: list[str], timeout: int = INSTALL_TIMEOUT, log=None, label: str = ""):
+    if log is None:
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                               env=_env(), check=False)
+            return p.returncode, (p.stdout or ""), (p.stderr or "")
+        except subprocess.TimeoutExpired:
+            return 124, "", "timed out after %ss" % timeout
+        except (OSError, ValueError) as e:
+            return 1, "", str(e)
+
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                           env=_env(), check=False)
-        return p.returncode, (p.stdout or ""), (p.stderr or "")
-    except subprocess.TimeoutExpired:
-        return 124, "", "timed out after %ss" % timeout
+        p = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", env=_env(),
+        )
     except (OSError, ValueError) as e:
         return 1, "", str(e)
+
+    out_buf: list[str] = []
+    err_buf: list[str] = []
+
+    def _drain(pipe, sink: list[str]) -> None:
+        if pipe is None:
+            return
+        try:
+            data = pipe.read()
+            if data:
+                sink.append(data)
+        except (OSError, ValueError):
+            pass
+
+    t1 = threading.Thread(target=_drain, args=(p.stdout, out_buf), daemon=True)
+    t2 = threading.Thread(target=_drain, args=(p.stderr, err_buf), daemon=True)
+    t1.start()
+    t2.start()
+
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    last_note = t0
+    tag = label or (argv[0] if argv else "install")
+    try:
+        while True:
+            now = time.monotonic()
+            rem = deadline - now
+            if rem <= 0:
+                try:
+                    p.kill()
+                    p.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                t1.join(timeout=2.0)
+                t2.join(timeout=2.0)
+                return 124, "".join(out_buf), "timed out after %ss" % timeout
+            try:
+                p.wait(timeout=min(0.5, rem))
+                break
+            except subprocess.TimeoutExpired:
+                now = time.monotonic()
+                if now - last_note >= 15.0:
+                    last_note = now
+                    try:
+                        log("[installer] still working on %s (%ds elapsed)..." % (tag, int(now - t0)))
+                    except Exception:
+                        pass
+
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        return p.returncode or 0, "".join(out_buf), "".join(err_buf)
+    finally:
+        for pipe in (p.stdout, p.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 def _sudo() -> list[str]:
@@ -156,7 +225,7 @@ def ensure_go(log) -> bool:
     log("[installer] Go missing/old — bootstrapping...")
     # 1) snap gives a recent Go cleanly.
     if shutil.which("snap") and _have_sudo():
-        rc, _, err = _run(_sudo() + ["snap", "install", "go", "--classic"])
+        rc, _, err = _run(_sudo() + ["snap", "install", "go", "--classic"], log=log, label="snap go")
         ensure_path()
         if _go_version_ok():
             log("[installer] installed Go via snap")
@@ -164,8 +233,8 @@ def ensure_go(log) -> bool:
         log("[installer] snap go failed: %s" % err.strip()[:160])
     # 2) apt golang-go (may be older; GOTOOLCHAIN=auto helps).
     if shutil.which("apt-get") and _have_sudo():
-        _run(_sudo() + ["apt-get", "update", "-y"], timeout=300)
-        rc, _, err = _run(_sudo() + ["apt-get", "install", "-y", "golang-go"])
+        _run(_sudo() + ["apt-get", "update", "-y"], timeout=300, log=log, label="apt-get update")
+        rc, _, err = _run(_sudo() + ["apt-get", "install", "-y", "golang-go"], log=log, label="golang-go")
         ensure_path()
         if tools.have("go"):
             log("[installer] installed Go via apt (golang-go)")
@@ -186,8 +255,8 @@ def install_tool(tool: str, log) -> bool:
             log("[installer] cannot apt-install %s (no apt / no passwordless sudo)" % tool)
             return False
         log("[installer] apt-get install %s ..." % APT_TOOLS[tool])
-        _run(_sudo() + ["apt-get", "update", "-y"], timeout=300)
-        rc, _, err = _run(_sudo() + ["apt-get", "install", "-y", APT_TOOLS[tool]])
+        _run(_sudo() + ["apt-get", "update", "-y"], timeout=300, log=log, label="apt-get update")
+        rc, _, err = _run(_sudo() + ["apt-get", "install", "-y", APT_TOOLS[tool]], log=log, label=tool)
         ensure_path()
         ok = tools.have(tool)
         log("[installer] %s %s" % (tool, "installed" if ok else "FAILED: " + err.strip()[:160]))
@@ -197,12 +266,12 @@ def install_tool(tool: str, log) -> bool:
         if not ensure_go(log):
             return False
         log("[installer] go install %s ..." % tool)
-        rc, _, err = _run(["go", "install", GO_TOOLS[tool]])
+        rc, _, err = _run(["go", "install", GO_TOOLS[tool]], log=log, label=tool)
         ensure_path()
         ok = tools.have(tool)
         if ok and tool == "nuclei":
             log("[installer] nuclei: fetching templates (best-effort)...")
-            _run(["nuclei", "-update-templates", "-silent"], timeout=600)
+            _run(["nuclei", "-update-templates", "-silent"], timeout=600, log=log, label="nuclei templates")
         log("[installer] %s %s" % (tool, "installed" if ok else "FAILED: " + err.strip()[:200]))
         return ok
 

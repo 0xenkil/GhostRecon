@@ -64,6 +64,7 @@ python3 ghostrecon.py example.com
 | `--auto-install` / `--no-auto-install` | Toggle auto-install of missing active tools (on by default in full mode) |
 | `--tools httpx,nmap` | Force a specific active toolset (overrides the AI plan) |
 | `--diff FILE\|latest` | Compare attack-surface drift against a prior JSON report (or `latest` in `--out`) |
+| `-q`, `--quiet` | Suppress per-step live CLI progress / streaming lines (show phase summaries only) |
 
 ---
 

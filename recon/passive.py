@@ -13,7 +13,9 @@ import json
 import re
 import socket
 import ssl
+import time
 from datetime import datetime, timezone
+from typing import Callable
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -69,40 +71,154 @@ def _session() -> requests.Session:
     return s
 
 
-def run_passive(host: str, base_url: str, store: FindingStore,
-                enforcer=None, ips: list[str] | None = None) -> dict:
+def run_passive(
+    host: str,
+    base_url: str,
+    store: FindingStore,
+    enforcer=None,
+    ips: list[str] | None = None,
+    progress: Callable[[dict], None] | None = None,
+) -> dict:
     """Run every passive check. Returns a raw dict (for the report / AI context).
 
     `enforcer` (a ScopeEnforcer) is used to SSRF-check redirect hops. `ips` are
     the already-resolved IPs of the target (for Shodan lookups); if omitted the
-    DNS step's A-records are used.
+    DNS step's A-records are used. `progress`, if supplied, receives live
+    per-step `start` and `done` event dicts.
     """
     raw: dict = {"host": host, "base_url": base_url}
     sess = _session()
-    raw["dns"] = _dns(host, store)
-    raw["whois"] = _whois_lookup(host, store)
-    raw["tls"] = _tls(host, store)
-    raw["http"] = _http_fingerprint(base_url, sess, store, enforcer)
-    raw["email_security"] = _email_security(host, store)
-    raw["well_known"] = _well_known(base_url, sess, store, enforcer)
-    raw["subdomains"] = _crtsh(host, sess, store)
-    raw["wayback"] = _wayback(host, sess, store)
-    # Deep passive surface: JS bundles/sourcemaps/secrets + dangling CNAME takeovers
     getter = lambda u, **kw: _safe_get(sess, u, store, enforcer, **kw)
-    raw["js_surface"] = surface.analyze_js_surface(
-        base_url, host, raw["http"].get("_body", ""), getter, enforcer, store
+    total_steps = 12
+    step_no = 0
+
+    def _step(key: str, label: str, fn: Callable[[], object], summarize: Callable[[object], str]):
+        nonlocal step_no
+        step_no += 1
+        idx = step_no
+        if progress is not None:
+            progress({"event": "start", "idx": idx, "total": total_steps, "step": key, "label": label})
+        before = len(store)
+        t0 = time.monotonic()
+        val = fn()
+        elapsed = time.monotonic() - t0
+        new_items = store.all()[before:]
+        notable = [f for f in new_items if f.severity in ("medium", "high", "critical")]
+        if progress is not None:
+            progress({
+                "event": "done",
+                "idx": idx,
+                "total": total_steps,
+                "step": key,
+                "label": label,
+                "elapsed": elapsed,
+                "added": len(new_items),
+                "summary": summarize(val),
+                "notable": notable,
+            })
+        return val
+
+    raw["dns"] = _step(
+        "dns", "DNS records",
+        lambda: _dns(host, store),
+        lambda v: "IP target (skipped)" if _is_ip(host) else ("%d record type(s)" % len(v) if v else "no records"),
     )
-    raw["http"].pop("_body", None)  # keep raw baseline compact
-    raw["takeovers"] = surface.check_subdomain_takeovers(
-        host, raw["subdomains"], getter, store
+    raw["whois"] = _step(
+        "whois", "WHOIS registration",
+        lambda: _whois_lookup(host, store),
+        lambda v: "IP target (skipped)" if _is_ip(host) else (str(v.get("registrar") or "record ok")[:40] if v else "no record"),
     )
+    raw["tls"] = _step(
+        "tls", "TLS & certificate",
+        lambda: _tls(host, store),
+        lambda v: str(v.get("protocol") or "no TLS") if isinstance(v, dict) else "no TLS",
+    )
+    raw["http"] = _step(
+        "http", "HTTP, headers, WAF & CORS",
+        lambda: _http_fingerprint(base_url, sess, store, enforcer),
+        lambda v: (
+            "HTTP %s%s" % (
+                v.get("status"),
+                (" · WAF: " + ", ".join(v["waf"])) if v.get("waf") else (
+                    (" · " + ", ".join(v["tech"][:3])) if v.get("tech") else ""
+                ),
+            )
+            if isinstance(v, dict) and v.get("status") else "unreachable"
+        ),
+    )
+    raw["email_security"] = _step(
+        "email_security", "Email security (SPF/DMARC)",
+        lambda: _email_security(host, store),
+        lambda v: (
+            "IP target (skipped)" if _is_ip(host) else
+            "SPF:%s DMARC:%s" % ("yes" if v.get("spf") else "no", "yes" if v.get("dmarc") else "no")
+        ),
+    )
+    raw["well_known"] = _step(
+        "well_known", "Well-known & sensitive paths",
+        lambda: _well_known(base_url, sess, store, enforcer),
+        lambda v: "%d path(s) responded" % len(v) if v else "none exposed",
+    )
+    raw["subdomains"] = _step(
+        "subdomains", "Certificate transparency (crt.sh)",
+        lambda: _crtsh(host, sess, store),
+        lambda v: "IP target (skipped)" if _is_ip(host) else "%d subdomain(s)" % len(v),
+    )
+    raw["wayback"] = _step(
+        "wayback", "Wayback Machine archive",
+        lambda: _wayback(host, sess, store),
+        lambda v: "IP target (skipped)" if _is_ip(host) else "%d archived URL(s)" % len(v),
+    )
+
+    # Deep passive surface: JS bundles/sourcemaps/secrets + dangling CNAME takeovers
+    def _do_js():
+        res = surface.analyze_js_surface(
+            base_url, host, raw["http"].get("_body", ""), getter, enforcer, store
+        )
+        raw["http"].pop("_body", None)  # keep raw baseline compact
+        return res
+
+    raw["js_surface"] = _step(
+        "js_surface", "JS bundles, endpoints & secrets",
+        _do_js,
+        lambda v: "%d script(s), %d endpoint(s)" % (len(v.get("scripts", [])), len(v.get("endpoints", []))),
+    )
+    raw["takeovers"] = _step(
+        "takeovers", "Subdomain takeover check",
+        lambda: surface.check_subdomain_takeovers(host, raw["subdomains"], getter, store),
+        lambda v: "%d dangling CNAME(s)" % len(v) if v else "clean",
+    )
+
     # Shodan (keyless InternetDB, or the authenticated host API when a key is set)
     # and VirusTotal (only when a key is present) — passive, zero packets at target.
-    shodan_ips = list(ips or raw.get("dns", {}).get("A", []) or [])
-    if _is_ip(host) and host not in shodan_ips:
-        shodan_ips.append(host)
-    raw["shodan"] = _shodan(shodan_ips, store)
-    raw["virustotal"] = _virustotal(host if _is_ip(host) else _registrable(host), store)
+    def _do_shodan():
+        shodan_ips = list(ips or raw.get("dns", {}).get("A", []) or [])
+        if _is_ip(host) and host not in shodan_ips:
+            shodan_ips.append(host)
+        return _shodan(shodan_ips, store)
+
+    raw["shodan"] = _step(
+        "shodan", "Shodan host intel",
+        _do_shodan,
+        lambda v: (
+            "%d IP(s), %d port(s)" % (
+                len(v),
+                len({p for info in v.values() for p in (info.get("ports") or [])}),
+            )
+            if v else "no indexed data"
+        ),
+    )
+    raw["virustotal"] = _step(
+        "virustotal", "VirusTotal reputation",
+        lambda: _virustotal(host if _is_ip(host) else _registrable(host), store),
+        lambda v: (
+            "skipped (no API key)" if not VIRUSTOTAL_API_KEY else (
+                "IP target (skipped)" if _is_ip(host) else (
+                    "reputation=%s" % v.get("reputation") if v else "no data"
+                )
+            )
+        ),
+    )
     return raw
 
 
